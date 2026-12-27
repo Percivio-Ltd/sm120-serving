@@ -9,6 +9,8 @@ from typing import Callable
 import numpy as np
 
 from .formats import STORAGE, decode, unpack
+from .ggml import BLOCKS, dequantize
+from .gguf import canonical
 from .source import RawTensor
 
 PACKED = ('MXFP4', 'NVFP4', 'INT4', 'F4')
@@ -81,6 +83,12 @@ class Weight:
         return [(t.name, t.dtype, t.shape) for t in (self.data, self.scale, self.global_scale) if t]
 
     def read(self, start, count, hashes):
+        if self.dtype in BLOCKS:
+            width, size = BLOCKS[self.dtype]
+            begin, skip = divmod(start, width)
+            length = (skip + count + width - 1) // width
+            raw = hashes.read(self.data, begin * size, length * size)
+            return dequantize(raw, self.dtype)[skip:skip + count]
         if self.dtype in PACKED:
             begin, end = start // 2, (start + count + 1) // 2
             values = unpack(hashes.read(self.data, begin, end - begin), self.dtype)
@@ -224,8 +232,9 @@ def _weight(name, data, tensors, fmt, config, block_size):
     return logical, Weight(shape, kind, data, scale, block, rows, global_scale)
 
 
-def weights(source, config, fmt, block_size, adapter):
-    tensors = source.inventory(allow_empty=adapter is not None)
+def weights(source, config, fmt, block_size, adapter, tensors=None):
+    if tensors is None:
+        tensors = source.inventory(allow_empty=adapter is not None)
     if adapter:
         custom = adapter(source.location, tensors, config)
         if custom is not None:
@@ -243,6 +252,8 @@ def weights(source, config, fmt, block_size, adapter):
     result, used = {}, set()
     for name, data in tensors.items():
         logical, weight = _weight(name, data, tensors, fmt, quant, block_size)
+        if source.gguf is not None:
+            logical = canonical(logical)
         if logical in result:
             raise ValueError(f'duplicate logical tensor {logical}')
         result[logical] = weight

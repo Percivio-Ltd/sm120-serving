@@ -27,9 +27,11 @@ def _e4m3(code):
 
 
 # E5M2 is the high byte of IEEE binary16. UE8M0 has no zero encoding.
+with np.errstate(invalid='ignore'):  # Converting signaling NaN codes is intentional.
+    E5M2 = (np.arange(256, dtype=np.uint16) << 8).view(np.float16).astype(np.float32)
 TABLES = {
     'F8_E4M3': np.array([_e4m3(i) for i in range(256)], np.float32),
-    'F8_E5M2': (np.arange(256, dtype=np.uint16) << 8).view(np.float16).astype(np.float32),
+    'F8_E5M2': E5M2,
     'F8_E8M0': np.array([2.**(i - 127) for i in range(255)] + [math.nan], np.float32),
 }
 E2M1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6], np.float32)

@@ -10,10 +10,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .ggml import BLOCKS
 from .layout import CustomTensor, Hashes, Weight, weights
 from .metadata import compare_metadata
 from .metrics import Stats
-from .source import HUB, Source
+from .probe import probe
+from .source import HUB, Budget, Source, VerificationFailure
 
 
 def category(name):
@@ -61,6 +63,28 @@ class View:
         return self.weight.read(start, count, hashes)
 
 
+def _expert_views(left, right, mappings):
+    """Keep all projections of an expert together when just one stack needs splitting."""
+    pattern = re.compile(r'(.*\bexperts)\.((?:gate_up|gate|up|down)_proj(?:\.weight)?)')
+    groups = {m[1] for name in left.keys() ^ right.keys() if (m := pattern.fullmatch(name))}
+    for side, mapping in zip((left, right), mappings):
+        for name in sorted(side):
+            match = pattern.fullmatch(name)
+            if not match or match[1] not in groups or len(side[name].shape) != 3:
+                continue
+            stack = side.pop(name)
+            count, rows, cols = stack.shape
+            if not 1 <= count <= 65536:
+                raise ValueError('invalid expert count')
+            mapping[name] = []
+            for i in range(count):
+                part = f'{match[1]}.{i}.{match[2]}'
+                if part in side:
+                    raise ValueError(f'duplicate expert {part}')
+                side[part] = View(stack.weight, (rows, cols), i * rows * cols)
+                mapping[name].append(part)
+
+
 def _split(one, other, mappings):
     for name in sorted(one.keys() - other.keys()):
         match = re.fullmatch(r'(.*\.)?(gate_up_proj|qkv_proj)(\.(?:weight|bias))?', name)
@@ -77,7 +101,7 @@ def _split(one, other, mappings):
                 or sum(s[0] for s in shapes) != fused.shape[0]):
             continue
         del one[name]
-        offset = 0
+        offset = fused.offset
         for part, shape in zip(names, shapes):
             one[part] = View(fused.weight, shape, offset)
             offset += math.prod(shape)
@@ -93,6 +117,25 @@ def _windows(total, budget, rng):
         start, end = total * i // strata, total * (i + 1) // strata
         length = budget * (i + 1) // strata - budget * i // strata
         yield rng.randint(start, end - length), length
+
+
+def _sample_limits(sources, inventories, sample_elements):
+    """Leave one block out of the largest tensor in each small remote GGUF shard."""
+    limits = {}
+    for source, raw in zip(sources, inventories):
+        if not source.remote or source.gguf is None:
+            continue
+        shards = defaultdict(list)
+        for t in raw.values():
+            shards[t.shard].append(t)
+        for name, tensors in shards.items():
+            source.unread[name] = [(min(t.offset for t in tensors), max(t.offset + t.nbytes for t in tensors))]
+            t = max(tensors, key=lambda item: item.nbytes)
+            width = BLOCKS[t.dtype][0] if t.dtype in BLOCKS else 1
+            # Four unaligned windows can round outwards by up to eight blocks.
+            if width < t.count <= sample_elements + 8 * width:
+                limits[t] = t.count - width
+    return limits
 
 
 def _peers(rows):
@@ -138,32 +181,70 @@ def _measure(row, views, windows, chunk, totals, sqnr, cosine, allow_sensitive):
     row['lossless'] = not changed and not stats.invalid
 
 
-def compare(reference, candidate, *, mode='sample', seed=42, sample_per_category=4,
+def compare(reference, candidate, *, mode='sample', max_gb=None, hf_base_url=HUB, **options):
+    """Compare both sources under a shared remote transfer cap."""
+    budget = Budget(max_gb)
+    sources = [Source(path, hf_base_url, budget, side)
+               for path, side in ((reference, 'reference'), (candidate, 'candidate'))]
+    try:
+        report = _compare(sources, mode, **options)
+    except VerificationFailure as exc:
+        report = dict(verdict='FAIL_DIFF', mode=mode, complete=False, failures=[exc.flag], error=str(exc))
+    except (ValueError, OSError, ArithmeticError, ImportError, RecursionError) as exc:
+        # Preserve the library's exceptions and let the CLI report partial reads.
+        exc.remote_bytes = budget.counts()
+        raise
+    report['remote_bytes'] = budget.counts()
+    report['max_gb'] = max_gb
+    return report
+
+
+def _compare(sources, mode, *, seed=42, sample_per_category=4,
             sample_elements=65536, chunk_elements=262144, min_sqnr_db=15., min_cosine=.98,
             allow_sensitive_diff=False, reference_format='auto', candidate_format='auto',
-            block_size=None, adapter=None, hf_base_url=HUB, fused=True):
+            block_size=None, adapter=None, fused=True, probe_blocks=None, probe_samples=8,
+            min_probe_cosine=.99, max_probe_rel_l2=.05):
     """Return a strict-JSON-compatible report. A sample verdict only covers the recorded windows."""
     if mode not in ('full', 'sample', 'headers'):
         raise ValueError('expected full, sample or headers mode')
     if not 1 <= chunk_elements <= 1048576 or min(sample_per_category, sample_elements) < 1:
         raise ValueError('invalid chunk or sample size')
-    if not math.isfinite(min_sqnr_db) or not -1 <= min_cosine <= 1 or (block_size is not None and block_size < 1):
+    if probe_blocks is not None and (probe_blocks < 1 or mode == 'headers'):
+        raise ValueError('--probe-blocks requires a positive count and sample or full mode')
+    if probe_samples < 1:
+        raise ValueError('--probe-samples must be positive')
+    if (not math.isfinite(min_sqnr_db) or not -1 <= min_cosine <= 1 or
+            not -1 <= min_probe_cosine <= 1 or not math.isfinite(max_probe_rel_l2) or max_probe_rel_l2 < 0 or
+            (block_size is not None and block_size < 1)):
         raise ValueError('invalid quality threshold or block size')
 
-    sources = [Source(path, hf_base_url) for path in (reference, candidate)]
+    inventories = [source.inventory(allow_empty=adapter is not None) for source in sources]
+    limits = _sample_limits(sources, inventories, sample_elements) if mode == 'sample' else {}
     metadata, configs = compare_metadata(*sources)
     formats = [reference_format, candidate_format]
     sides = []
     provenance = []
-    for source, config, fmt in zip(sources, configs, formats):
-        tensors = weights(source, config, fmt, block_size, adapter)
+    for source, config, fmt, raw in zip(sources, configs, formats, inventories):
+        tensors = weights(source, config, fmt, block_size, adapter, raw)
         sides.append({n: View(w, tuple(w.shape)) for n, w in tensors.items()})
-        provenance.append(dict(**source.provenance(), index_sha256=source.index_sha256,
+        container = 'gguf' if source.gguf is not None else 'safetensors'
+        provenance.append(dict(**source.provenance(), container=container, index_sha256=source.index_sha256,
                                headers_sha256=source.headers, tensors=len(tensors),
                                elements=sum(math.prod(w.shape) for w in tensors.values())))
     left, right = sides
     mappings = [{}, {}]
+    if any(source.gguf is not None for source in sources):
+        for side in sides:
+            for name in list(side):
+                key = name.replace('.shared_experts.', '.shared_expert.')
+                if re.search(r'\bexperts\.(gate_up|gate|up|down)_proj$', key):
+                    key += '.weight'
+                if key != name:
+                    if key in side:
+                        raise ValueError(f'duplicate canonical name {key}')
+                    side[key] = side.pop(name)
     if fused:
+        _expert_views(left, right, mappings)
         _split(left, right, mappings[0])
         _split(right, left, mappings[1])
     missing = sorted(left.keys() - right.keys())
@@ -195,6 +276,11 @@ def compare(reference, candidate, *, mode='sample', seed=42, sample_per_category
         for row in selected:
             name = row['name']
             total = row['elements']
+            if limits:
+                for view in (left[name], right[name]):
+                    limit = limits.get(getattr(view.weight, 'data', None))
+                    if limit is not None and limit > view.offset:
+                        total = min(total, limit - view.offset)
             windows = list(_windows(total, sample_elements if mode == 'sample' else total, rng))
             _measure(row, (left[name], right[name]), windows, chunk_elements, categories,
                      min_sqnr_db, min_cosine, allow_sensitive_diff)
@@ -206,6 +292,13 @@ def compare(reference, candidate, *, mode='sample', seed=42, sample_per_category
             row['failures'].append(issue)
         if row['failures']:
             failures.append(row['name'])
+    probes = None
+    if probe_blocks is not None:
+        probes = probe(sides, configs, seed, probe_blocks, probe_samples, chunk_elements,
+                       min_probe_cosine, max_probe_rel_l2)
+        if not probes['blocks']:
+            failures.append('probe:no_matched_blocks')
+        failures.extend('probe:' + b['name'] for b in probes['blocks'] if b['failures'])
     checked = sum(row['checked'] for row in selected)
     complete = mode != 'headers' and not (missing or extra) and len(rows) == len(selected) and all(
         row['checked'] == row['elements'] for row in selected)
@@ -216,7 +309,11 @@ def compare(reference, candidate, *, mode='sample', seed=42, sample_per_category
     elif not checked:
         verdict = 'FAIL_DIFF'
         failures.append('no comparable elements')
-    elif (not any(mappings) and all(r['bit_exact'] and r['lossless'] for r in selected)
+    elif probes and probes['worst']['max_abs_err']:
+        verdict = 'QUANTIZED_CLEAN'
+    elif (not any(mappings) and provenance[0]['container'] == provenance[1]['container']
+          and (sources[0].gguf is None or sources[0].headers == sources[1].headers)
+          and all(r['bit_exact'] and r['lossless'] for r in selected)
           and all(m['sha256'][0] == m['sha256'][1] for m in metadata.values())):
         verdict = 'BIT_EXACT'
     elif all(r['lossless'] for r in selected):
@@ -224,10 +321,13 @@ def compare(reference, candidate, *, mode='sample', seed=42, sample_per_category
     else:
         verdict = 'QUANTIZED_CLEAN'
     return dict(verdict=verdict, mode=mode, complete=complete, seed=seed,
-                policy=dict(min_sqnr_db=min_sqnr_db, min_cosine=min_cosine,
-                            allow_sensitive_diff=allow_sensitive_diff, sample_elements=sample_elements,
-                            sample_per_category=sample_per_category, formats=formats, block_size=block_size),
                 checked_tensors=len(selected), checked_elements=checked, failures=failures,
                 reference=provenance[0], candidate=provenance[1], metadata=metadata, missing=missing,
                 extra=extra, mappings=mappings, tensors=rows,
-                categories={k: s.metrics() for k, s in sorted(categories.items())})
+                categories={k: s.metrics() for k, s in sorted(categories.items())},
+                probe=probes,
+                policy=dict(min_sqnr_db=min_sqnr_db, min_cosine=min_cosine,
+                            allow_sensitive_diff=allow_sensitive_diff, sample_elements=sample_elements,
+                            sample_per_category=sample_per_category, formats=formats, block_size=block_size,
+                            probe_blocks=probe_blocks, probe_samples=probe_samples,
+                            min_probe_cosine=min_probe_cosine, max_probe_rel_l2=max_probe_rel_l2))

@@ -68,3 +68,39 @@ class Checkpoints(unittest.TestCase):
         report = json.loads(output.read_text())
         self.assertIn(report['verdict'], run.stdout)
         return report
+
+
+def gguf(path, tensors, fields=None, version=3):
+    """Write a GGUF fixture from (type number, logical shape, payload) tuples."""
+    def string(s):
+        raw = s.encode()
+        return struct.pack('<Q', len(raw)) + raw
+
+    fields = fields or {}
+    header = bytearray(struct.pack('<4sIQQ', b'GGUF', version, len(tensors), len(fields)))
+    for key, value in fields.items():
+        header.extend(string(key))
+        if isinstance(value, list):
+            header.extend(struct.pack('<IIQ', 9, 8, len(value)) + b''.join(map(string, value)))
+        elif isinstance(value, str):
+            header.extend(struct.pack('<I', 8) + string(value))
+        elif key in ('split.no', 'split.count'):
+            header.extend(struct.pack('<IH', 2, value))
+        else:
+            header.extend(struct.pack('<II', 4, value))
+    data = bytearray()
+    alignment = fields.get('general.alignment', 32)
+    for key, (kind, shape, raw) in tensors.items():
+        data.extend(bytes(-len(data) % alignment))
+        header.extend(string(key) + struct.pack('<I', len(shape)))
+        header.extend(struct.pack('<' + 'Q' * len(shape), *reversed(shape)))
+        header.extend(struct.pack('<IQ', kind, len(data)))
+        data.extend(raw)
+    header.extend(bytes(-len(header) % alignment))
+    path.write_bytes(header + data)
+    return len(header)
+
+
+def gg_tensor(values, dtype='F32'):
+    _, shape, raw = tensor(values, dtype)
+    return {'F32': 0, 'F16': 1, 'BF16': 30}[dtype], shape, raw

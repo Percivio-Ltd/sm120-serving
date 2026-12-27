@@ -1,14 +1,17 @@
 import hashlib
+import json
 import math
 import re
 import struct
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
 
 import numpy as np
 
-from _fixtures import Checkpoints, header, metadata, tensor, write
+from _fixtures import ROOT, Checkpoints, gg_tensor, gguf, header, metadata, tensor, write
 from weight_verify.source import INDEX, RawTensor, Source
 from weight_verify.verify import compare
 
@@ -123,6 +126,13 @@ class RangeTests(Checkpoints):
                 name = self.path.split('/')[-1]
                 path = owner.a / name
                 interval = self.headers.get('Range')
+                if owner.fault == 'redirect' and name == 'alias.gguf':
+                    self.send_response(302)
+                    self.send_header('Location', '/model.gguf')
+                    self.send_header('Content-Length', '4')
+                    self.end_headers()
+                    self.wfile.write(b'skip')
+                    return
                 if not path.exists() or (owner.fault == 'denied' and name == 'config.json'):
                     self.send_error(403 if owner.fault == 'denied' else 404)
                     return
@@ -201,6 +211,114 @@ class RangeTests(Checkpoints):
         for root in (self.a, self.b):
             (root / 'generation_config.json').unlink()
         self.assertEqual(self.run_remote()['verdict'], 'BIT_EXACT')
+
+    def test_gguf_repo_discovery_split_and_explicit_ranges(self):
+        (self.a / INDEX).unlink()
+        (self.a / 'model.safetensors').unlink()
+        files = [f'weights-{i:05d}-of-00002.gguf' for i in (1, 2)]
+        metadata(self.a, {'siblings': [{'rfilename': f} for f in reversed(files)]}, 'v1')
+        starts = {}
+        for i, name in enumerate(files):
+            values = {k: (0, shape, raw) for k, (_, shape, raw) in list(self.tensors.items())[i*2:i*2+2]}
+            starts[name] = gguf(self.a / name, values, {'split.no': i, 'split.count': 2})
+        for mode, suffix in [('headers', ''), ('sample', ''), ('sample', '/' + files[1])]:
+            self.requests.clear()
+            report = compare('hf://org/repo@v1' + suffix, self.b, mode=mode, hf_base_url=self.base,
+                             sample_elements=128)
+            self.assertEqual(report['verdict'], 'HEADERS_ONLY' if mode == 'headers' else 'LOSSLESS_EQUIVALENT')
+            total = sum(n for _, _, n, _ in self.requests)
+            self.assertEqual(report['remote_bytes'], dict(reference=total, candidate=0, total=total))
+            self.assertEqual([url for url, r, _, _ in self.requests if not r],
+                             [] if suffix else ['/api/models/org/repo/revision/v1'])
+            for name in files:
+                reads = [(r, n) for url, r, n, _ in self.requests if url.endswith(name)]
+                self.assertTrue(reads and all(r for r, n in reads))
+                transferred = sum(n for r, n in reads)
+                self.assertLess(transferred, (self.a / name).stat().st_size / 100)
+                self.assertEqual(transferred, starts[name] + (0 if mode == 'headers' else 2 * 128 * 4))
+
+    def test_redirect_keeps_range_and_does_not_drain_body(self):
+        self.fault = 'redirect'
+        prefix = gguf(self.a / 'model.gguf', {'weight': gg_tensor([1, 2, 3])})
+        source = Source('hf://org/repo/alias.gguf', self.base)
+        self.assertEqual(source.inventory()['weight'].shape, (3,))
+        self.assertEqual(source.budget.counts()['total'], prefix)
+        self.assertTrue(all(r for url, r, n, _ in self.requests))
+
+    def test_gguf_probe_budget_and_cli(self):
+        x = np.arange(1, 33, dtype='f4').reshape(4, 8)
+        matrices = {'gate': x, 'up': x * .01, 'down': x.T}
+        table = np.arange(8192, dtype='f4')
+        gguf(self.a / 'weights.gguf', {'token_embd.weight': gg_tensor(table),
+                                      **{f'blk.0.ffn_{p}.weight': gg_tensor(w) for p, w in matrices.items()}})
+        write(self.b, {'model.embed_tokens.weight': tensor(table),
+                       **{f'model.layers.0.mlp.{p}_proj.weight': tensor(w) for p, w in matrices.items()}})
+        remote = 'hf://org/repo/weights.gguf'
+        options = dict(hf_base_url=self.base, sample_elements=2, sample_per_category=1)
+        base = compare(remote, self.b, **options)['remote_bytes']['total']
+        self.requests.clear()
+        full = compare(remote, self.b, probe_blocks=1, **options)
+        self.assertEqual(full['verdict'], 'LOSSLESS_EQUIVALENT')
+        self.assertEqual(full['probe']['worst']['rel_l2'], 0.)
+        self.assertEqual(full['remote_bytes']['total'], base + 3 * x.nbytes)
+        self.assertEqual(sum(n for _, _, n, _ in self.requests), base + 3 * x.nbytes)
+        self.requests.clear()
+        failed = compare(remote, self.b, probe_blocks=1, max_gb=(base + x.nbytes - 1) / 1e9, **options)
+        self.assertEqual(failed['failures'], ['remote_budget'])
+        self.assertEqual(failed['remote_bytes']['total'], base)
+        self.assertEqual(sum(n for _, _, n, _ in self.requests), base)
+        output = self.tmp / 'result.json'
+        run = subprocess.run([sys.executable, '-B', '-m', 'weight_verify', remote, self.b,
+                              '--hf-base-url', self.base, '--max-gb', str(base / 1e9), '--json', output,
+                              '--probe-blocks', '--sample-elements', '2', '--sample-per-category', '1'],
+                             cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn(f'reference {base}  candidate 0  total {base}', run.stdout)
+        self.assertEqual(json.loads(output.read_text())['failures'], ['remote_budget'])
+
+    def test_small_gguf_sample_never_covers_whole_shard(self):
+        values = np.arange(128, dtype='f4')
+        file = self.a / 'small.gguf'
+        gguf(file, {'w': gg_tensor(values)})
+        write(self.b, {'w': tensor(values)})
+        report = compare('hf://org/repo/small.gguf', self.b, hf_base_url=self.base)
+        self.assertEqual(report['verdict'], 'LOSSLESS_EQUIVALENT')
+        self.assertFalse(report['complete'])
+        self.assertLess(report['remote_bytes']['total'], file.stat().st_size)
+
+    def test_single_quant_block_needs_full_mode(self):
+        gguf(self.a / 'one.gguf', {'w': (8, (32,), struct.pack('<e', 1.) + bytes(range(32)))})
+        write(self.b, {'w': tensor(np.arange(32))})
+        report = compare('hf://org/repo/one.gguf', self.b, hf_base_url=self.base, sample_elements=1)
+        self.assertIn('full', report['error'])
+        self.assertEqual(compare('hf://org/repo/one.gguf', self.b, hf_base_url=self.base,
+                                 mode='full')['verdict'], 'LOSSLESS_EQUIVALENT')
+
+    def test_quantized_range_rounds_outward_to_whole_blocks(self):
+        blocks = 1 << 14
+        block = struct.pack('<e', .25) + bytes(range(32))
+        file = self.a / 'quant.gguf'
+        start = gguf(file, {'w': (8, (blocks, 32), block * blocks)})
+        write(self.b, {'w': tensor(np.tile(np.arange(32) / 4., (blocks, 1)))})
+        report = compare('hf://org/repo/quant.gguf', self.b, hf_base_url=self.base, sample_elements=128)
+        self.assertEqual(report['verdict'], 'LOSSLESS_EQUIVALENT')
+        expected = []
+        for pos, n in report['tensors'][0]['windows']:
+            begin = start + pos // 32 * 34
+            end = start + (pos + n + 31) // 32 * 34 - 1
+            expected.append(f'bytes={begin}-{end}')
+        self.assertEqual([r for _, r, _, _ in self.requests[-4:]], expected)
+        self.assertLess(report['remote_bytes']['total'], file.stat().st_size / 100)
+
+    def test_tokenizer_array_header_batched_without_payload(self):
+        file = self.a / 'tokens.gguf'
+        tokens = [str(i) for i in range(4096)]
+        start = gguf(file, {'weight': gg_tensor([1.])}, {'tokenizer.ggml.tokens': tokens})
+        src = Source('hf://org/repo/tokens.gguf', self.base)
+        src.inventory()
+        self.assertEqual(src.gguf['tokenizer.ggml.tokens'], tokens)
+        self.assertEqual(sum(n for _, _, n, _ in self.requests), start)
+        self.assertLess(len(self.requests), 32)
 
 
 class ConsistencyTests(Checkpoints):
