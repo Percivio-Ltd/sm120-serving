@@ -13,6 +13,7 @@ Recipes, vLLM patches, kernels and a benchmark from Percivio's work on fast serv
 | [`pruned-draft-head/`](pruned-draft-head/) | vLLM patch: MTP drafting against a pruned FP8 copy of the output head |
 | [`strict-tool-grammar/`](strict-tool-grammar/) | vLLM patch: strict Qwen tool calls without arguments close instead of running on in hidden whitespace |
 | [`bench/`](bench/) | Single-stream long-context decode benchmark for any OpenAI-compatible server (Python standard library only) |
+| [`weight-verify/`](weight-verify/) | Compare local and Hugging Face safetensors checkpoints, from header checks to streamed numerical error by tensor and category (Python and NumPy) |
 
 Each directory's README gives its measurements: the host, the clock, the number of runs and the limits.
 
